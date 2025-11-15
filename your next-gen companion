@@ -1,0 +1,369 @@
+// Emo Robot Sketch for Arduino Nano with Emotional Reactions - OPTIMIZED
+// Components: Touch Sensor, Vibration Sensor, Ultrasonic Sensor, OLED 0.96" Display
+
+#include <Adafruit_SSD1306.h>
+#include <FluxGarage_RoboEyes.h>
+
+// --- DISPLAY CONFIGURATION ---
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+RoboEyes<Adafruit_SSD1306> roboEyes(display);
+
+// --- SENSOR PINS ---
+#define TOUCH_PIN 2         // Digital pin for touch sensor
+#define VIBRATION_PIN 3     // Digital pin for vibration sensor
+#define TRIG_PIN 4          // Ultrasonic sensor trigger
+#define ECHO_PIN 5          // Ultrasonic sensor echo
+
+// --- ROBOT STATES ---
+enum RobotState {
+  ROBOT_NORMAL = 0,         // Eyes looking around normally
+  ROBOT_HAPPY = 1,          // Happy reaction with horizontal flicker
+  ROBOT_DIZZY = 2,          // Fast horizontal flicker with normal eyes when vibrating
+  ROBOT_ANGRY = 3,          // Angry expression after vibration
+  ROBOT_SLEEPY_TRANSITION = 4, // Getting sleepy after inactivity
+  ROBOT_SLEEPING = 5,       // Sleeping until interaction
+  ROBOT_GUN_POINTED = 6,    // Gun pointed at robot (15cm)
+  ROBOT_DEAD = 7            // Shot dead (eyes closed)
+};
+
+// --- TIMING CONSTANTS ---
+const unsigned long INACTIVITY_TIMEOUT = 10000UL;    // 10 seconds to start sleepy transition
+const unsigned long SLEEPY_DURATION = 10000UL;       // 10 seconds sleepy animation
+const unsigned long SLEEP_DURATION = 10000UL;        // 10 seconds sleeping
+const unsigned long ANGRY_DURATION = 3000UL;         // 3 seconds angry after vibration
+const unsigned long DEAD_DURATION = 5000UL;          // 5 seconds dead after shot
+const unsigned long VIBRATION_DEBOUNCE = 100UL;      // Vibration debounce delay
+const unsigned long GUN_POINT_DISTANCE = 15;         // 15cm - gun pointed
+
+// --- STATE VARIABLES ---
+RobotState currentState = ROBOT_NORMAL;
+unsigned long lastInteractionTime = 0;
+unsigned long stateChangeTimer = 0;
+unsigned long lastVibrationTime = 0;
+bool vibrationDetected = false;
+bool lastVibrationState = false;
+
+// --- OPTIMIZATION VARIABLES ---
+unsigned long lastTouchCheck = 0;
+unsigned long lastVibrationCheck = 0;
+unsigned long lastUltrasonicCheck = 0;
+unsigned long lastDisplayUpdate = 0;
+const unsigned long TOUCH_INTERVAL = 50;        // Check touch every 50ms
+const unsigned long VIBRATION_INTERVAL = 80;    // Check vibration every 80ms
+const unsigned long ULTRASONIC_INTERVAL = 200;  // Check ultrasonic every 200ms
+const unsigned long DISPLAY_INTERVAL = 100;     // Update display every 100ms
+
+// --- FUNCTION PROTOTYPES ---
+void setRobotState(RobotState newState);
+void setNormalState();
+void setHappyState();
+void setDizzyState();
+void setAngryState();
+void setSleepyTransition();
+void setSleepingState();
+void setGunPointedState();
+void setDeadState();
+void handleTouchSensor();
+void handleVibrationSensor();
+void handleUltrasonicSensor();
+long getDistanceFast();
+bool hasTimeElapsed(unsigned long startTime, unsigned long timeout);
+
+void setup() {
+  pinMode(TOUCH_PIN, INPUT);
+  pinMode(VIBRATION_PIN, INPUT);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  
+  // Initialize OLED Display
+  if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) { 
+    for(;;); 
+  }
+
+  // Initialize Robo Eyes
+  roboEyes.begin(SCREEN_WIDTH, SCREEN_HEIGHT, 100);
+
+  // Set initial state
+  setRobotState(ROBOT_NORMAL);
+  lastInteractionTime = millis();
+}
+
+void loop() {
+  unsigned long currentTime = millis();
+  
+  // --- OPTIMIZED SENSOR READING ---
+  // Check touch sensor frequently (highest priority)
+  if (currentTime - lastTouchCheck >= TOUCH_INTERVAL) {
+    handleTouchSensor();
+    lastTouchCheck = currentTime;
+  }
+  
+  // Check vibration sensor regularly
+  if (currentTime - lastVibrationCheck >= VIBRATION_INTERVAL) {
+    handleVibrationSensor();
+    lastVibrationCheck = currentTime;
+  }
+  
+  // Check ultrasonic sensor less frequently (slowest sensor)
+  if (currentTime - lastUltrasonicCheck >= ULTRASONIC_INTERVAL) {
+    handleUltrasonicSensor();
+    lastUltrasonicCheck = currentTime;
+  }
+  
+  // Update display at controlled rate
+  if (currentTime - lastDisplayUpdate >= DISPLAY_INTERVAL) {
+    roboEyes.update();
+    lastDisplayUpdate = currentTime;
+  }
+  
+  // State Management (runs every loop)
+  switch (currentState) {
+    case ROBOT_NORMAL:
+      // Check for inactivity timeout
+      if (hasTimeElapsed(lastInteractionTime, INACTIVITY_TIMEOUT)) {
+        setRobotState(ROBOT_SLEEPY_TRANSITION);
+      }
+      break;
+      
+    case ROBOT_HAPPY:
+      // Happy state is temporary, return to normal after touch ends
+      // (handled in handleTouchSensor)
+      break;
+      
+    case ROBOT_DIZZY:
+      // Stay in dizzy state while vibration continues
+      // Transition handled in handleVibrationSensor
+      break;
+      
+    case ROBOT_ANGRY:
+      // Return to normal after angry duration
+      if (hasTimeElapsed(stateChangeTimer, ANGRY_DURATION)) {
+        setRobotState(ROBOT_NORMAL);
+        lastInteractionTime = currentTime;
+      }
+      break;
+      
+    case ROBOT_SLEEPY_TRANSITION:
+      // Transition to sleep after duration
+      if (hasTimeElapsed(stateChangeTimer, SLEEPY_DURATION)) {
+        setRobotState(ROBOT_SLEEPING);
+      }
+      break;
+      
+    case ROBOT_SLEEPING:
+      // Auto-wake after sleep duration
+      if (hasTimeElapsed(stateChangeTimer, SLEEP_DURATION)) {
+        setRobotState(ROBOT_NORMAL);
+        lastInteractionTime = currentTime;
+      }
+      break;
+      
+    case ROBOT_GUN_POINTED:
+      // Stay in gun pointed state while distance is close
+      // Transition handled in handleUltrasonicSensor
+      break;
+      
+    case ROBOT_DEAD:
+      // Return to normal after dead duration
+      if (hasTimeElapsed(stateChangeTimer, DEAD_DURATION)) {
+        setRobotState(ROBOT_NORMAL);
+        lastInteractionTime = currentTime;
+      }
+      break;
+  }
+}
+
+// --- SENSOR HANDLING FUNCTIONS ---
+
+void handleTouchSensor() {
+  if (digitalRead(TOUCH_PIN) == HIGH) {
+    // Touch detected - set happy state
+    if (currentState != ROBOT_HAPPY && currentState != ROBOT_DIZZY && currentState != ROBOT_ANGRY) {
+      setRobotState(ROBOT_HAPPY);
+    }
+    lastInteractionTime = millis();
+  } else {
+    // Touch released - return to normal if we were in happy state
+    if (currentState == ROBOT_HAPPY) {
+      setRobotState(ROBOT_NORMAL);
+      lastInteractionTime = millis();
+    }
+  }
+}
+
+void handleVibrationSensor() {
+  bool currentVibration = digitalRead(VIBRATION_PIN);
+  unsigned long currentTime = millis();
+  
+  // Debounce vibration sensor
+  if (currentVibration != lastVibrationState) {
+    lastVibrationTime = currentTime;
+  }
+  
+  if (hasTimeElapsed(lastVibrationTime, VIBRATION_DEBOUNCE)) {
+    if (currentVibration && !vibrationDetected) {
+      // Vibration started - go to dizzy state
+      vibrationDetected = true;
+      if (currentState != ROBOT_DIZZY && currentState != ROBOT_SLEEPING && currentState != ROBOT_DEAD) {
+        setRobotState(ROBOT_DIZZY);
+      }
+      lastInteractionTime = currentTime;
+    } 
+    else if (!currentVibration && vibrationDetected) {
+      // Vibration stopped - go to ANGRY state
+      vibrationDetected = false;
+      if (currentState == ROBOT_DIZZY) {
+        setRobotState(ROBOT_ANGRY);
+      }
+      lastInteractionTime = currentTime;
+    }
+  }
+  
+  lastVibrationState = currentVibration;
+}
+
+void handleUltrasonicSensor() {
+  long distance = getDistanceFast();
+  
+  // Only react to valid distance readings (0-50cm)
+  if (distance > 0 && distance <= 50) {
+    if (distance <= GUN_POINT_DISTANCE && currentState == ROBOT_NORMAL) {
+      // Gun pointed at robot - go to tired state
+      setRobotState(ROBOT_GUN_POINTED);
+      lastInteractionTime = millis();
+    }
+    else if (distance <= 5 && currentState == ROBOT_GUN_POINTED) {
+      // Shot from close distance - go to dead state
+      setRobotState(ROBOT_DEAD);
+      lastInteractionTime = millis();
+    }
+    else if (distance > GUN_POINT_DISTANCE + 5 && currentState == ROBOT_GUN_POINTED) {
+      // Gun moved away - return to normal
+      setRobotState(ROBOT_NORMAL);
+      lastInteractionTime = millis();
+    }
+  }
+}
+
+// OPTIMIZED: Faster distance measurement with shorter timeout
+long getDistanceFast() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(5);  // Shorter pulse for speed
+  digitalWrite(TRIG_PIN, LOW);
+  
+  // Shorter timeout since we only care about close distances
+  long duration = pulseIn(ECHO_PIN, HIGH, 15000); // 15ms timeout instead of 30ms
+  
+  if (duration == 0) return -1; // No echo detected
+  long distance = duration * 0.034 / 2;
+  return distance;
+}
+
+// --- HELPER FUNCTIONS ---
+
+bool hasTimeElapsed(unsigned long startTime, unsigned long timeout) {
+  return (millis() - startTime) >= timeout;
+}
+
+// --- STATE MANAGEMENT FUNCTIONS ---
+
+void setRobotState(RobotState newState) {
+  if (currentState == newState) return;
+  
+  currentState = newState;
+  stateChangeTimer = millis();
+
+  // Reset all animations
+  roboEyes.setMood(DEFAULT);
+  roboEyes.setHFlicker(OFF);
+  roboEyes.setVFlicker(OFF);
+  roboEyes.setIdleMode(OFF);
+  roboEyes.setAutoblinker(OFF);
+  
+  switch (currentState) {
+    case ROBOT_NORMAL:
+      setNormalState();
+      break;
+    case ROBOT_HAPPY:
+      setHappyState();
+      break;
+    case ROBOT_DIZZY:
+      setDizzyState();
+      break;
+    case ROBOT_ANGRY:
+      setAngryState();
+      break;
+    case ROBOT_SLEEPY_TRANSITION:
+      setSleepyTransition();
+      break;
+    case ROBOT_SLEEPING:
+      setSleepingState();
+      break;
+    case ROBOT_GUN_POINTED:
+      setGunPointedState();
+      break;
+    case ROBOT_DEAD:
+      setDeadState();
+      break;
+  }
+}
+
+void setNormalState() {
+  // Normal looking around with blinking
+  roboEyes.setMood(DEFAULT);
+  roboEyes.setIdleMode(ON, 2, 2);      // Eyes look around
+  roboEyes.setAutoblinker(ON, 3, 2);   // Normal blinking
+  roboEyes.open();
+}
+
+void setHappyState() {
+  // Happy with horizontal flicker (excited shaking)
+  roboEyes.setMood(HAPPY);
+  roboEyes.setHFlicker(ON, 2);         // Horizontal flicker - happy shaking
+  roboEyes.open();
+}
+
+void setDizzyState() {
+  // Fast horizontal flicker with NORMAL eyes for dizzy effect
+  roboEyes.setMood(DEFAULT);           // Normal eyes (not happy)
+  roboEyes.setHFlicker(ON, 6);         // Fast and wide horizontal flicker - dizzy
+  roboEyes.open();
+}
+
+void setAngryState() {
+  // ANGRY expression after vibration stops
+  roboEyes.setMood(ANGRY);             // ANGRY mood
+  roboEyes.setHFlicker(ON, 4);         // Angry flicker
+  roboEyes.setAutoblinker(ON, 2, 1);   // Fast blinking - angry
+  roboEyes.open();
+}
+
+void setGunPointedState() {
+  // Tired expression when gun is pointed
+  roboEyes.setMood(TIRED);
+  roboEyes.setAutoblinker(ON, 6, 1);   // Slow blinking - tired/scared
+  roboEyes.open();
+}
+
+void setSleepyTransition() {
+  // Getting sleepy - eyes closing
+  roboEyes.setMood(TIRED);
+  roboEyes.close();                     // Eyes closing
+}
+
+void setSleepingState() {
+  // Fully asleep
+  roboEyes.close();
+  roboEyes.setMood(TIRED);
+}
+
+void setDeadState() {
+  // Shot dead - eyes closed for 5 seconds
+  roboEyes.close();
+  roboEyes.setMood(TIRED);
+}
